@@ -231,3 +231,89 @@ graceful stop after the current job finishes.
 
 - `email.send`: registered via `@register_handler("email.send")`. It does not send email; it only logs
   that the demo handler ran.
+
+## Phase 3 — Dead-Letter Inspection, Requeue, and Observability
+
+Phase 3 adds controlled failed-job inspection and replay, lightweight queue statistics, and
+consistent structured key=value logging across the API, queue operations, and worker.
+No new SQL migration is required; Phase 3 uses the schema from `001_initial_schema.sql` and
+`002_worker_leases.sql`.
+
+### Dead-letter listing and requeue (`app/queue.py`, `app/main.py`)
+
+#### `GET /jobs/failed`
+
+Lists jobs with `status = 'failed'`, ordered by `updated_at DESC, id DESC`.
+
+Query parameters:
+
+- `limit`: integer, `1–200`, default `50`
+- `offset`: integer, `>= 0`, default `0`
+
+Response (`200 OK`):
+
+```json
+{
+  "items": ["...JobResponse objects..."],
+  "total": 1,
+  "limit": 50,
+  "offset": 0
+}
+```
+
+Returns `422` for invalid query bounds and `503` (`{"detail": "database unavailable"}`) on DB failure.
+
+#### `POST /jobs/{job_id}/requeue`
+
+Controlled replay of a single failed job. Locks the target row with `FOR UPDATE` and applies this
+reset policy when `status = 'failed'`:
+
+- `status` -> `'pending'`
+- `attempts` -> `0` (grants a fresh retry budget up to `max_attempts`)
+- `last_error` -> `NULL`
+- `available_at` -> `now()` (eligible for immediate claim)
+- `locked_by`, `locked_at`, `lease_expires_at` -> `NULL`
+- `updated_at` -> `now()`
+
+Identity, `idempotency_key`, `job_type`, `payload`, `payload_sha256`, `max_attempts`, and `created_at`
+are preserved unchanged.
+
+Responses:
+
+- `200 OK`: the reset `JobResponse`
+- `404 Not Found`: `{"detail": "job not found"}`
+- `409 Conflict`: `{"detail": "only failed jobs can be requeued"}`
+- `422 Unprocessable Entity`: `job_id` is not a valid UUID
+- `503 Service Unavailable`: `{"detail": "database unavailable"}`
+
+### Queue stats (`app/queue.py`, `app/main.py`)
+
+#### `GET /jobs/stats`
+
+Returns a lightweight status breakdown computed with a single SQL query (no payloads or secrets):
+
+```json
+{
+  "pending": 2,
+  "processing": 1,
+  "completed": 10,
+  "failed": 1,
+  "total": 14,
+  "expired_leases": 0,
+  "oldest_pending_age_seconds": 12.34
+}
+```
+
+- `expired_leases`: count of jobs with `status = 'processing' AND lease_expires_at <= now()`.
+- `oldest_pending_age_seconds`: seconds since the earliest `created_at` among `pending` jobs
+  (clamped to `>= 0.0`), or `null` when no jobs are pending.
+- Returns `503` (`{"detail": "database unavailable"}`) on DB failure.
+
+Note: Static routes `/jobs/stats` and `/jobs/failed` are registered before `/jobs/{job_id}`.
+
+### Structured diagnostics logging
+
+API (`app/main.py`), queue (`app/queue.py`), and worker (`app/worker.py`) emit structured
+`event=<name> ...` log messages with identifiers (`job_id`, `worker_id`, `job_type`, `attempts`,
+`status`) and exception class names (`error_class=<ClassName>`). Logs never include payloads,
+raw database or handler exception messages, DSNs, or secrets.

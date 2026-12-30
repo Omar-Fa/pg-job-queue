@@ -71,7 +71,12 @@ def process_one(
                     if not extend_lease(hb_conn, job["id"], worker_id, lease_duration):
                         return
             except psycopg.Error as exc:
-                logger.warning("lease heartbeat failed: %s", type(exc).__name__)
+                logger.warning(
+                    "event=heartbeat_error job_id=%s worker_id=%s error_class=%s",
+                    job["id"],
+                    worker_id,
+                    type(exc).__name__,
+                )
 
     heartbeat_thread = threading.Thread(
         target=heartbeat,
@@ -87,7 +92,14 @@ def process_one(
             raise LookupError(f"no handler registered for job_type {job['job_type']}")
         handler(job["payload"])
     except Exception as exc:
-        logger.error("job %s failed: %s", job["id"], type(exc).__name__)
+        logger.error(
+            "event=job_handler_error job_id=%s worker_id=%s job_type=%s attempts=%d error_class=%s",
+            job["id"],
+            worker_id,
+            job["job_type"],
+            job["attempts"],
+            type(exc).__name__,
+        )
         error_text = f"{type(exc).__name__}: {exc}"
     finally:
         heartbeat_stop.set()
@@ -95,8 +107,20 @@ def process_one(
 
     with connect(settings) as conn:
         if error_text is None:
-            if not complete_job(conn, job["id"], worker_id):
-                logger.warning("could not complete job %s: lease lost", job["id"])
+            if complete_job(conn, job["id"], worker_id):
+                logger.info(
+                    "event=job_completed job_id=%s worker_id=%s job_type=%s attempts=%d",
+                    job["id"],
+                    worker_id,
+                    job["job_type"],
+                    job["attempts"],
+                )
+            else:
+                logger.warning(
+                    "event=job_lease_lost job_id=%s worker_id=%s operation=complete",
+                    job["id"],
+                    worker_id,
+                )
         else:
             new_status = fail_job(
                 conn,
@@ -106,7 +130,11 @@ def process_one(
                 backoff_base_seconds=backoff_base_seconds,
             )
             if new_status is None:
-                logger.warning("could not fail job %s: lease lost", job["id"])
+                logger.warning(
+                    "event=job_lease_lost job_id=%s worker_id=%s operation=fail",
+                    job["id"],
+                    worker_id,
+                )
     return True
 
 
@@ -131,7 +159,7 @@ def run_worker(
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[sig] = signal.signal(sig, request_stop)
 
-    logger.info("worker %s started", worker_id)
+    logger.info("event=worker_started worker_id=%s", worker_id)
     try:
         while not stop.is_set():
             try:
@@ -142,7 +170,11 @@ def run_worker(
                     backoff_base_seconds=backoff_base_seconds,
                 )
             except psycopg.Error as exc:
-                logger.warning("worker database error: %s", type(exc).__name__)
+                logger.warning(
+                    "event=worker_db_error worker_id=%s error_class=%s",
+                    worker_id,
+                    type(exc).__name__,
+                )
                 processed = False
 
             if once:
@@ -153,7 +185,7 @@ def run_worker(
         if threading.current_thread() is threading.main_thread():
             for sig, previous in previous_handlers.items():
                 signal.signal(sig, previous)
-        logger.info("worker %s stopped", worker_id)
+        logger.info("event=worker_stopped worker_id=%s", worker_id)
 
 
 def main(argv: list[str] | None = None) -> None:

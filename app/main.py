@@ -3,13 +3,27 @@ from typing import Annotated
 from uuid import UUID
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from psycopg.types.json import Jsonb
 
 from app.config import Settings, get_settings
 from app.db import check_database, connect
 from app.hashing import hash_payload
-from app.schemas import HealthResponse, JobCreate, JobResponse
+from app.queue import (
+    DEFAULT_FAILED_LIST_LIMIT,
+    MAX_FAILED_LIST_LIMIT,
+    count_failed_jobs,
+    get_queue_stats,
+    list_failed_jobs,
+    requeue_failed_job,
+)
+from app.schemas import (
+    FailedJobsResponse,
+    HealthResponse,
+    JobCreate,
+    JobResponse,
+    QueueStatsResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +88,10 @@ def create_job(job: JobCreate, response: Response, settings: SettingsDep) -> Job
                 SELECT_JOB_BY_KEY_SQL, (job.idempotency_key,)
             ).fetchone()
     except psycopg.Error as exc:
-        logger.error("database error during job creation: %s", type(exc).__name__)
+        logger.error(
+            "event=api_db_error operation=create_job error_class=%s",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="database unavailable",
@@ -94,13 +111,93 @@ def create_job(job: JobCreate, response: Response, settings: SettingsDep) -> Job
     return JobResponse(**existing)
 
 
+@app.get("/jobs/stats", response_model=QueueStatsResponse, tags=["jobs"])
+def queue_stats(settings: SettingsDep) -> QueueStatsResponse:
+    try:
+        with connect(settings) as conn:
+            stats = get_queue_stats(conn)
+    except psycopg.Error as exc:
+        logger.error(
+            "event=api_db_error operation=queue_stats error_class=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="database unavailable",
+        ) from None
+    return QueueStatsResponse(**stats)
+
+
+@app.get("/jobs/failed", response_model=FailedJobsResponse, tags=["jobs"])
+def failed_jobs(
+    settings: SettingsDep,
+    limit: Annotated[
+        int, Query(ge=1, le=MAX_FAILED_LIST_LIMIT)
+    ] = DEFAULT_FAILED_LIST_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> FailedJobsResponse:
+    try:
+        with connect(settings) as conn:
+            rows = list_failed_jobs(conn, limit=limit, offset=offset)
+            total = count_failed_jobs(conn)
+    except psycopg.Error as exc:
+        logger.error(
+            "event=api_db_error operation=list_failed_jobs error_class=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="database unavailable",
+        ) from None
+    return FailedJobsResponse(
+        items=[JobResponse(**row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post("/jobs/{job_id}/requeue", response_model=JobResponse, tags=["jobs"])
+def requeue_job(job_id: UUID, settings: SettingsDep) -> JobResponse:
+    try:
+        with connect(settings) as conn:
+            outcome, row = requeue_failed_job(conn, job_id)
+    except psycopg.Error as exc:
+        logger.error(
+            "event=api_db_error operation=requeue_job job_id=%s error_class=%s",
+            job_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="database unavailable",
+        ) from None
+
+    if outcome == "not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="job not found",
+        )
+    if outcome == "not_failed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="only failed jobs can be requeued",
+        )
+    assert row is not None
+    return JobResponse(**row)
+
+
 @app.get("/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
 def get_job(job_id: UUID, settings: SettingsDep) -> JobResponse:
     try:
         with connect(settings) as conn:
             row = conn.execute(SELECT_JOB_BY_ID_SQL, (job_id,)).fetchone()
     except psycopg.Error as exc:
-        logger.error("database error during job lookup: %s", type(exc).__name__)
+        logger.error(
+            "event=api_db_error operation=get_job job_id=%s error_class=%s",
+            job_id,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="database unavailable",

@@ -49,3 +49,20 @@ class JobResponse(BaseModel):
     last_error: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class FailedJobsResponse(BaseModel):
+    items: list[JobResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class QueueStatsResponse(BaseModel):
+    pending: int
+    processing: int
+    completed: int
+    failed: int
+    total: int
+    expired_leases: int
+    oldest_pending_age_seconds: float | None
