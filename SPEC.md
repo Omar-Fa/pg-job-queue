@@ -148,3 +148,86 @@ No ORM and no migration framework are used.
 Error responses use only fixed `detail` strings. The app logs only the exception class name
 for database errors. It never logs connection strings, passwords, or raw database error text.
 `.env` is ignored by git. Only `.env.example` is committed.
+
+## Phase 2 — Worker, Leases, and Retries
+
+Phase 2 adds a Postgres-backed worker loop with row-level locking, lease expiration recovery,
+heartbeats, ownership checks, and exponential retry backoff.
+
+### Schema migration (`sql/002_worker_leases.sql`)
+
+Adds lease and scheduling columns to `jobs`:
+
+- `available_at TIMESTAMPTZ NOT NULL DEFAULT now()` — earliest time the job may be claimed
+- `locked_by TEXT` — ID of the worker holding the active lease (`NULL` when unlocked)
+- `locked_at TIMESTAMPTZ` — time the current lease was acquired (`NULL` when unlocked)
+- `lease_expires_at TIMESTAMPTZ` — time the current lease expires (`NULL` when unlocked)
+
+Status values in Phase 2:
+
+- `pending` — ready to claim once `available_at <= now()` and `attempts < max_attempts`
+- `processing` — currently leased by a worker
+- `completed` — finished successfully (any existing `succeeded` rows are migrated to `completed`)
+- `failed` — reached `max_attempts` via handler failure or lease expiration
+
+The `jobs_status_valid` check constraint is updated to `('pending', 'processing', 'completed', 'failed')`,
+and a partial index `idx_jobs_pending_claim` is added on `(available_at, created_at) WHERE status = 'pending'`.
+
+### Queue operations (`app/queue.py`)
+
+- **Claim (`claim_job`)**: Selects one ready row (`status = 'pending'`, `available_at <= now()`,
+  `attempts < max_attempts`) ordered by `(available_at, created_at)` using `FOR UPDATE SKIP LOCKED`,
+  atomically sets `status = 'processing'`, increments `attempts`, sets `locked_by`, `locked_at = now()`,
+  `lease_expires_at = now() + lease_duration`, and `updated_at = now()`. Default lease duration is `30` seconds.
+- **Reclaim (`reclaim_expired_leases`)**: Finds jobs with `status = 'processing'` and
+  `lease_expires_at <= now()`, sets `last_error = 'lease expired'`, clears `locked_by`, `locked_at`,
+  and `lease_expires_at`, and updates `updated_at = now()`. Rows with `attempts < max_attempts` return to
+  `pending` with `available_at = now()`; rows with `attempts >= max_attempts` transition to `failed`.
+- **Heartbeat (`extend_lease`)**: Extends `lease_expires_at = now() + lease_duration` and `updated_at = now()`
+  only when `id`, `locked_by`, and `status = 'processing'` all match. Returns `False` if ownership was lost.
+- **Complete (`complete_job`)**: Sets `status = 'completed'`, clears `locked_by`, `locked_at`, and
+  `lease_expires_at`, and updates `updated_at = now()` only when `id`, `locked_by`, and
+  `status = 'processing'` match. Returns `False` if ownership was lost.
+- **Fail (`fail_job`)**: Locks the row `FOR UPDATE` only if `id`, `locked_by`, and `status = 'processing'`
+  match (returning `None` otherwise). Truncates `last_error` to `500` characters and clears lock fields.
+  - If `attempts < max_attempts`: sets `status = 'pending'` and `available_at = now() + delay`, returning `'pending'`.
+  - If `attempts >= max_attempts`: sets `status = 'failed'`, returning `'failed'`.
+
+### Backoff formula (`backoff_seconds`)
+
+For 1-based `attempts`:
+
+$$\text{delay} = \min(5 \times 2^{\max(\text{attempts} - 1,\, 0)},\, 300) \text{ seconds}$$
+
+- Attempt 1 failure: `5s`
+- Attempt 2 failure: `10s`
+- Attempt 3 failure: `20s`
+- Capped at `300s` (5 minutes)
+
+Defaults: `DEFAULT_BACKOFF_BASE_SECONDS = 5.0`, `MAX_BACKOFF_SECONDS = 300.0`, `MAX_ERROR_LENGTH = 500`.
+
+### Worker loop and CLI (`app/worker.py`)
+
+Run with:
+
+```sh
+python -m app.worker [--worker-id ID] [--once] [--poll-interval SECONDS] \
+    [--lease-seconds SECONDS] [--backoff-base-seconds SECONDS]
+```
+
+- `--worker-id`: defaults to `worker-<pid>`
+- `--once`: reclaim, attempt to claim and run at most one job, then exit
+- `--poll-interval`: sleep interval when no job is ready (default `1.0` seconds)
+- `--lease-seconds`: lease duration per claim/heartbeat (default `30.0` seconds)
+- `--backoff-base-seconds`: base delay for exponential backoff (default `5.0` seconds)
+
+Each `process_one` iteration reclaims expired leases, claims one job, runs a daemon heartbeat thread
+extending the lease every `max(lease_duration / 3, 0.1)` seconds, executes the registered handler from
+`HANDLERS`, and calls `complete_job` or `fail_job`. Unregistered `job_type` values raise `LookupError`,
+recorded as `LookupError: no handler registered for job_type ...`. `SIGINT` and `SIGTERM` request a
+graceful stop after the current job finishes.
+
+### Demo handler
+
+- `email.send`: registered via `@register_handler("email.send")`. It does not send email; it only logs
+  that the demo handler ran.
