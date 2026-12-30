@@ -317,3 +317,24 @@ API (`app/main.py`), queue (`app/queue.py`), and worker (`app/worker.py`) emit s
 `event=<name> ...` log messages with identifiers (`job_id`, `worker_id`, `job_type`, `attempts`,
 `status`) and exception class names (`error_class=<ClassName>`). Logs never include payloads,
 raw database or handler exception messages, DSNs, or secrets.
+
+## Phase 4 — Operational Hardening and Runbook
+
+Phase 4 hardens worker lifecycle behavior, repository hygiene, and operational documentation
+without changing any Phase 1–3 API or schema contracts.
+
+- **Worker hardening (`app/worker.py`)**:
+  - CLI numeric flags validate bounds (`--poll-interval > 0`, `--lease-seconds > 0`,
+    `--backoff-base-seconds >= 0`).
+  - Signal handler (`SIGINT`/`SIGTERM`) only sets the stop event (no logging inside signal context),
+    and `run_worker` accepts an optional `stop_event` for deterministic shutdown testing and logs
+    `event=worker_stopped worker_id=<id> stop_requested=<bool>`.
+  - Heartbeat loop (`_heartbeat_loop`) logs `event=job_lease_lost ... operation=heartbeat` if
+    ownership is lost mid-job, and `process_one` logs `event=heartbeat_join_timeout` if joining the
+    heartbeat thread exceeds its timeout.
+- **Repository hygiene**:
+  - `.gitattributes` enforces LF line endings (`* text=auto eol=lf`).
+  - `pyproject.toml` description reflects both the API and worker.
+- **Operations (`RUNBOOK.md`)**:
+  - Documents local startup, migration verification, worker CLI usage, lease-expiry recovery,
+    DLQ inspection/requeue workflow, Docker test/lint execution, and safe teardown (`docker compose down`).

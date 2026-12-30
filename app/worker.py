@@ -43,6 +43,47 @@ def handle_send_email(payload: dict[str, Any]) -> None:
     logger.info("demo handler email.send ran")
 
 
+def _positive_float(raw: str) -> float:
+    value = float(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return value
+
+
+def _non_negative_float(raw: str) -> float:
+    value = float(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return value
+
+
+def _heartbeat_loop(
+    settings: Settings,
+    job_id: Any,
+    worker_id: str,
+    lease_duration: timedelta,
+    heartbeat_stop: threading.Event,
+) -> None:
+    interval = max(lease_duration.total_seconds() / 3.0, 0.1)
+    while not heartbeat_stop.wait(interval):
+        try:
+            with connect(settings) as hb_conn:
+                if not extend_lease(hb_conn, job_id, worker_id, lease_duration):
+                    logger.warning(
+                        "event=job_lease_lost job_id=%s worker_id=%s operation=heartbeat",
+                        job_id,
+                        worker_id,
+                    )
+                    return
+        except psycopg.Error as exc:
+            logger.warning(
+                "event=heartbeat_error job_id=%s worker_id=%s error_class=%s",
+                job_id,
+                worker_id,
+                type(exc).__name__,
+            )
+
+
 def process_one(
     settings: Settings,
     worker_id: str,
@@ -62,24 +103,9 @@ def process_one(
         return False
 
     heartbeat_stop = threading.Event()
-
-    def heartbeat() -> None:
-        interval = max(lease_duration.total_seconds() / 3.0, 0.1)
-        while not heartbeat_stop.wait(interval):
-            try:
-                with connect(settings) as hb_conn:
-                    if not extend_lease(hb_conn, job["id"], worker_id, lease_duration):
-                        return
-            except psycopg.Error as exc:
-                logger.warning(
-                    "event=heartbeat_error job_id=%s worker_id=%s error_class=%s",
-                    job["id"],
-                    worker_id,
-                    type(exc).__name__,
-                )
-
     heartbeat_thread = threading.Thread(
-        target=heartbeat,
+        target=_heartbeat_loop,
+        args=(settings, job["id"], worker_id, lease_duration, heartbeat_stop),
         daemon=True,
         name=f"heartbeat-{job['id']}",
     )
@@ -104,6 +130,12 @@ def process_one(
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=2.0)
+        if heartbeat_thread.is_alive():
+            logger.warning(
+                "event=heartbeat_join_timeout job_id=%s worker_id=%s",
+                job["id"],
+                worker_id,
+            )
 
     with connect(settings) as conn:
         if error_text is None:
@@ -146,13 +178,13 @@ def run_worker(
     poll_interval: float = DEFAULT_POLL_SECONDS,
     lease_duration: timedelta = timedelta(seconds=DEFAULT_LEASE_SECONDS),
     backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    """Poll for jobs until SIGINT/SIGTERM, or until one poll when once is True."""
-    stop = threading.Event()
+    """Poll for jobs until SIGINT/SIGTERM, stop_event is set, or one poll when once is True."""
+    stop = stop_event if stop_event is not None else threading.Event()
     previous_handlers: dict[int, Any] = {}
 
-    def request_stop(signum: int, _frame: object) -> None:
-        logger.info("received signal %s, stopping after the current job", signum)
+    def request_stop(_signum: int, _frame: object) -> None:
         stop.set()
 
     if threading.current_thread() is threading.main_thread():
@@ -185,7 +217,11 @@ def run_worker(
         if threading.current_thread() is threading.main_thread():
             for sig, previous in previous_handlers.items():
                 signal.signal(sig, previous)
-        logger.info("event=worker_stopped worker_id=%s", worker_id)
+        logger.info(
+            "event=worker_stopped worker_id=%s stop_requested=%s",
+            worker_id,
+            stop.is_set(),
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -196,11 +232,11 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="claim and run at most one job, then exit",
     )
-    parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_SECONDS)
-    parser.add_argument("--lease-seconds", type=float, default=DEFAULT_LEASE_SECONDS)
+    parser.add_argument("--poll-interval", type=_positive_float, default=DEFAULT_POLL_SECONDS)
+    parser.add_argument("--lease-seconds", type=_positive_float, default=DEFAULT_LEASE_SECONDS)
     parser.add_argument(
         "--backoff-base-seconds",
-        type=float,
+        type=_non_negative_float,
         default=DEFAULT_BACKOFF_BASE_SECONDS,
     )
     args = parser.parse_args(argv)
